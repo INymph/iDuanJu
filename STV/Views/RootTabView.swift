@@ -18,6 +18,7 @@ struct RootTabView: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var musicPlayer = MusicPlayerEngine.shared
     @ObservedObject private var gate = SourceGate.shared
     @State private var tab: Int
@@ -81,6 +82,7 @@ struct RootTabView: View {
                     tabSlot(Self.profileTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { ProfileView() }
                     tabSlot(Self.searchTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { SearchView() }
                 }
+                .animation(DS.motion(DS.pageFade, reduce: reduceMotion), value: tab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(rootBg.ignoresSafeArea())
                 .tint(STVTheme.accent)
@@ -155,6 +157,7 @@ struct RootTabView: View {
             Stack(path: $paths[idx], reserveBottomBar: reserveBottomBar, leadingRail: leadingRail, content: content)
                 .environment(\.rootTabActive, active)
                 .opacity(active ? 1 : 0)
+                .scaleEffect(active || reduceMotion ? 1 : 0.988)
                 .zIndex(active ? 1 : 0)
                 .allowsHitTesting(active)
                 .accessibilityHidden(!active)
@@ -164,6 +167,7 @@ struct RootTabView: View {
 
 private struct Stack<V: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var path: NavigationPath
     var reserveBottomBar: Bool = true
     var leadingRail: CGFloat = 0
@@ -212,7 +216,13 @@ struct GlassTabBar: View {
     }
 
     private func pick(_ i: Int) {
-        if i == selection { onReselect(i) } else { selection = i }
+        if i == selection {
+            DS.haptic(.impactSoft)
+            onReselect(i)
+        } else {
+            DS.haptic(.tab)
+            selection = i
+        }
     }
 }
 
@@ -309,6 +319,12 @@ struct GlassNavigationRail: View {
     }
 
     private func pick(_ i: Int) {
-        if i == selection { onReselect(i) } else { selection = i }
+        if i == selection {
+            DS.haptic(.impactSoft)
+            onReselect(i)
+        } else {
+            DS.haptic(.tab)
+            selection = i
+        }
     }
 }

@@ -1324,7 +1324,7 @@ struct PlayerScreen: View {
             // Same direction within the streak window adds up: +10, +20, +30 …
             let total = (seekRun.flatMap { now.timeIntervalSince($0.at) < 0.9 && ($0.total > 0) == (step > 0) ? $0.total : nil } ?? 0) + step
             co.seek(by: Double(step))
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            DS.haptic(.impactRigid)
             withAnimation(.easeOut(duration: 0.12)) { seekRun = (total, now) }
             flashChrome()
             Task {
@@ -1361,7 +1361,7 @@ struct PlayerScreen: View {
         pendingLock = false
         pendingCancel = false
         withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) { speedMode = true }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        DS.haptic(.impactMedium)
         if co.paused { co.togglePause() }
         co.applyRate(previewRate)
     }
@@ -1392,7 +1392,7 @@ struct PlayerScreen: View {
                 if next != previewRate {
                     previewRate = next
                     co.applyRate(next)
-                    UISelectionFeedbackGenerator().selectionChanged()
+                    DS.haptic(.segment)
                 }
             }
         }
@@ -1408,12 +1408,12 @@ struct PlayerScreen: View {
         }
         if pendingCancel {
             co.unlockRate()
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            DS.haptic(.warning)
             return
         }
         if pendingLock {
             co.lockRate(previewRate)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            DS.haptic(.confirm)
             return
         }
         co.restoreLockedOrNormal()

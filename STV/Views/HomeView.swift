@@ -265,12 +265,14 @@ struct HomeView: View {
     @ObservedObject private var cmsStore = CMSStore.shared
     @State private var source: HomeSource
     @State private var scrollSourceKey: String?
+    @State private var pendingScrollKey: String?
+    @State private var pendingScrollTask: Task<Void, Never>?
     @State private var subs: [HomeSource: HomeTab]
     /// Cached: building it walks every site, plugin and 采集站, and it used to run several times per body.
     @State private var sources: [HomeSource] = HomeSource.all
-    /// Lazy page mounting: only build the active page, its immediate ±1 swipe neighbors, and previously visited pages
-    /// so jumping across tabs or installing a new plugin never instantiates all intermediate pages on the main thread.
-    @State private var visited: Set<HomeSource>
+    /// Lazy page mounting: only build the active page, its immediate ±1 swipe neighbors, and up to 4 recently visited
+    /// pages so jumping across tabs never instantiates all intermediate pages or bloats body diffing.
+    @State private var visited: [HomeSource]
     @State private var scrolled: [HomeSource: Bool] = [:]
     @State private var headerSpan: VSpan?
     @State private var safeSpan: VSpan?
@@ -291,6 +293,7 @@ struct HomeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.railLeadingInset) private var railInset
     @Environment(\.rootTabActive) private var rootTabActive
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var rest: VSpan? {
         guard let h = headerSpan, let s = safeSpan else { return nil }
         return VSpan(top: h.bottom, bottom: s.bottom)
@@ -321,6 +324,14 @@ struct HomeView: View {
         _visited = State(initialValue: [src])
     }
 
+    private func recordVisited(_ s: HomeSource) {
+        visited.removeAll { $0 == s }
+        visited.append(s)
+        if visited.count > 4 {
+            visited.removeFirst(visited.count - 4)
+        }
+    }
+
     private func shouldMount(_ s: HomeSource) -> Bool {
         if s == source || visited.contains(s) { return true }
         guard let cur = sources.firstIndex(of: source), let idx = sources.firstIndex(of: s) else { return false }
@@ -346,46 +357,47 @@ struct HomeView: View {
     @ViewBuilder
     private var pagerContent: some View {
         if #available(iOS 17.0, *) {
-            // Native ScrollView paging avoids UIPageViewController selection desyncs on iOS 17/18/26
-            // when sources are added, removed, reordered, or mounted lazily.
-            // GeometryReader keeps each page full-bleed (matching TabView(.page) without double safe-area insets),
-            // and scrollPosition(id:) binds directly to ForEach's Identifiable ID type (String = HomeSource.key).
+            // Native ScrollView paging driven solely by `.scrollPosition(id:)` (no ScrollViewReader.scrollTo),
+            // preventing SwiftUI paging-tracker fights and snap-back when tapping the source bar.
             GeometryReader { geo in
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 0) {
-                            ForEach(sources, id: \.key) { s in
-                                pageCell(s)
-                                    .frame(width: geo.size.width, height: geo.size.height)
-                                    .id(s.key)
-                            }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(sources, id: \.key) { s in
+                            pageCell(s)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .id(s.key)
                         }
-                        .scrollTargetLayout()
                     }
-                    .scrollTargetBehavior(.paging)
-                    .scrollPosition(id: $scrollSourceKey)
-                    .scrollIndicators(.hidden)
-                    .task(id: Int(geo.size.width)) {
-                        guard geo.size.width > 0 else { return }
-                        if source != sources.first {
-                            proxy.scrollTo(source.key, anchor: .leading)
-                        }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $scrollSourceKey)
+                .scrollIndicators(.hidden)
+                .task(id: Int(geo.size.width)) {
+                    guard geo.size.width > 0 else { return }
+                    if scrollSourceKey != source.key {
                         scrollSourceKey = source.key
                     }
-                    .compatOnChange(of: source) { next in
-                        if !visited.contains(next) { visited.insert(next) }
-                        if scrollSourceKey != next.key {
-                            let prevIdx = scrollSourceKey.flatMap { k in sources.firstIndex(where: { $0.key == k }) }
-                            let nextIdx = sources.firstIndex(of: next)
-                            if let prevIdx, let nextIdx, abs(prevIdx - nextIdx) == 1 {
-                                withAnimation(DS.select) {
-                                    scrollSourceKey = next.key
-                                    proxy.scrollTo(next.key, anchor: .leading)
-                                }
-                            } else {
-                                scrollSourceKey = next.key
-                                proxy.scrollTo(next.key, anchor: .leading)
-                            }
+                }
+                .compatOnChange(of: source) { next in
+                    recordVisited(next)
+                    guard scrollSourceKey != next.key else { return }
+                    let prevIdx = scrollSourceKey.flatMap { k in sources.firstIndex(where: { $0.key == k }) }
+                    let nextIdx = sources.firstIndex(of: next)
+                    pendingScrollTask?.cancel()
+                    pendingScrollKey = next.key
+                    let anim: Animation = if let prevIdx, let nextIdx, abs(prevIdx - nextIdx) <= 2 {
+                        DS.motion(DS.pager, reduce: reduceMotion)
+                    } else {
+                        DS.pageFade
+                    }
+                    withAnimation(anim) {
+                        scrollSourceKey = next.key
+                    }
+                    pendingScrollTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 420_000_000)
+                        if !Task.isCancelled && pendingScrollKey == next.key {
+                            pendingScrollKey = nil
                         }
                     }
                 }
@@ -425,8 +437,16 @@ struct HomeView: View {
         .navigationDestination(isPresented: $pushOnboardingWebDAV) { WebDAVSyncView() }
         .compatOnChange(of: sourceRevisionToken) { _ in refreshSources() }
         .compatOnChange(of: scrollSourceKey) { nextKey in
+            if let pending = pendingScrollKey {
+                if nextKey == pending {
+                    pendingScrollKey = nil
+                    pendingScrollTask?.cancel()
+                }
+                return
+            }
             guard let nextKey, nextKey != source.key, let next = sources.first(where: { $0.key == nextKey }) else { return }
-            if !visited.contains(next) { visited.insert(next) }
+            recordVisited(next)
+            DS.haptic(.pageSnap)
             source = next
         }
         .task {
@@ -450,7 +470,7 @@ struct HomeView: View {
         let now = HomeSource.all
         if now != sources { sources = now }
         if !now.contains(source), let first = now.first { source = first }
-        if !visited.contains(source) { visited.insert(source) }
+        recordVisited(source)
         if scrollSourceKey != source.key { scrollSourceKey = source.key }
     }
 
@@ -2103,6 +2123,15 @@ enum HomeFmt {
     }
 }
 
+private struct ChannelTabPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .animation(DS.press, value: configuration.isPressed)
+    }
+}
+
 /// 分类条：未选中 17pt 次要色，选中 20pt 粗体 + 品牌色短条（随选中项滑动）；点击或翻页时选中项自动滚到居中。
 struct HomeChannelBar<T: Hashable>: View {
     let items: [T]
@@ -2111,34 +2140,47 @@ struct HomeChannelBar<T: Hashable>: View {
     var ink: Color = .white
     var horizontalPadding: CGFloat = 20
     @Namespace private var ns
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .lastTextBaseline, spacing: 22) {
+                HStack(alignment: .lastTextBaseline, spacing: 2) {
                     ForEach(items, id: \.self) { it in
                         let on = it == selection
                         // Do NOT wrap `selection = it` in `withAnimation`: `TabView(.page)` (`UIPageViewController`)
                         // otherwise sweeps & synchronously instantiates every intermediate page on the main thread.
-                        Button { if !on { DS.tick(); selection = it } } label: {
+                        Button {
+                            guard !on else { return }
+                            DS.haptic(.selection)
+                            selection = it
+                        } label: {
                             UnderlineTabLabel(title: label(it), on: on, ink: ink, inkOff: STVTheme.secondary, ns: ns)
-                                .frame(minHeight: 40, alignment: .bottom)
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 44, minHeight: 44, alignment: .bottom)
                                 .contentShape(Rectangle())
-                        }.buttonStyle(.plain).id(it).accessibilityIdentifier("home.channel.\(label(it))")
-                            .accessibilityAddTraits(on ? .isSelected : [])
+                        }
+                        .buttonStyle(ChannelTabPressStyle())
+                        .id(it)
+                        .accessibilityIdentifier("home.channel.\(label(it))")
+                        .accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
-                .padding(.horizontal, horizontalPadding)
-                .animation(DS.select, value: selection)
-                .animation(DS.select, value: items)
+                .padding(.horizontal, max(0, horizontalPadding - 10))
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: selection)
             }
             .accessibilityIdentifier("home.channels")
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
                                          .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
-            .compatOnChange(of: selection) { it in withAnimation(DS.select) { proxy.scrollTo(it, anchor: .center) } }
+            .compatOnChange(of: selection) { it in
+                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(it, anchor: .center) }
+            }
             .compatOnChange(of: items) { _ in proxy.scrollTo(selection, anchor: .center) }
-            .onAppear { proxy.scrollTo(selection, anchor: .center) }
+            .onAppear {
+                DS.prepareHaptics()
+                proxy.scrollTo(selection, anchor: .center)
+            }
         }
-        .frame(height: 40)
+        .frame(height: 44)
     }
 }
 
@@ -2320,7 +2362,10 @@ private struct PosterHero: View {
                     }
                     .buttonStyle(PressScale(scale: 0.96))
 
-                    Button { DS.tick(); library.toggleFavorite(s) } label: {
+                    Button {
+                        DS.haptic(fav ? .impactSoft : .confirm)
+                        library.toggleFavorite(s)
+                    } label: {
                         Image(systemName: fav ? "heart.fill" : "heart")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(fav ? STVTheme.favorite : .white)

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreHaptics
 
 // i短剧 redesign building blocks (ui-redesign/styles.css + video.css). Colours come from STVTheme; every size here
 // is the spec's pt value. Screens compose these instead of styling controls ad hoc.
@@ -8,15 +9,41 @@ import UIKit
 
 enum DS {
     /// One spring for selection changes (tabs, segments, chips) and one for panels / bars.
-    static let select = Animation.spring(response: 0.32, dampingFraction: 0.86)
-    static let panel = Animation.spring(response: 0.42, dampingFraction: 0.88)
-    static let press = Animation.spring(response: 0.22, dampingFraction: 0.8)
+    static let select = Animation.spring(response: 0.30, dampingFraction: 0.88)
+    static let pager = Animation.spring(response: 0.28, dampingFraction: 0.90)
+    static let pageFade = Animation.easeOut(duration: 0.18)
+    static let panel = Animation.spring(response: 0.40, dampingFraction: 0.88)
+    static let press = Animation.spring(response: 0.20, dampingFraction: 0.82)
     /// Reduce Motion: cross-fade instead of springs.
     static func motion(_ a: Animation, reduce: Bool) -> Animation { reduce ? .easeOut(duration: 0.18) : a }
 
-    @MainActor private static let selectionHaptic = UISelectionFeedbackGenerator()
+    enum HapticStyle {
+        /// Micro-tick for chips, source tabs, and list toggles.
+        case selection
+        /// Crisp mechanical switch for root tab bar / rail.
+        case tab
+        /// Snappy detent for segmented controls.
+        case segment
+        /// Airy boundary tick when horizontal swipe settles on a new page.
+        case pageSnap
+        case impactLight
+        case impactMedium
+        case impactRigid
+        case impactSoft
+        /// Two-pulse "light anticipation + solid landing" for favorites, saves, and confirmations.
+        case confirm
+        case warning
+        case error
+    }
+
+    /// Pre-warms haptic generators before a gesture or transition so the first tap has zero cold-start delay.
+    @MainActor static func prepareHaptics() { HapticEngine.shared.prepare() }
+
+    /// Semantic, zero-latency haptic feedback backed by Core Haptics (with pre-warmed UIKit fallback).
+    @MainActor static func haptic(_ style: HapticStyle) { HapticEngine.shared.play(style) }
+
     /// Haptic tick for a meaningful selection (segment, tab, switch, reader theme). Never on plain navigation.
-    @MainActor static func tick() { selectionHaptic.selectionChanged() }
+    @MainActor static func tick() { HapticEngine.shared.play(.selection) }
 
     /// Puts the keyboard away.
     @MainActor static func endEditing() { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
@@ -57,6 +84,190 @@ enum DS {
         if s.source.isLongVideo { return Fmt.meta(s) }
         let parts = [s.tags.first, s.episodeCount > 0 ? "\(s.episodeCount) 集" : nil].compactMap { $0 }
         return parts.isEmpty ? heat(s) : parts.joined(separator: " · ")
+    }
+}
+
+/// Core Haptics engine with pre-warmed UIKit generators, throttling, and zero-tail transient tuning.
+@MainActor
+private final class HapticEngine {
+    static let shared = HapticEngine()
+
+    private var engine: CHHapticEngine?
+    private var engineNeedsStart = true
+    private let supportsHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
+
+    private let selectionGen = UISelectionFeedbackGenerator()
+    private let lightGen = UIImpactFeedbackGenerator(style: .light)
+    private let mediumGen = UIImpactFeedbackGenerator(style: .medium)
+    private let rigidGen = UIImpactFeedbackGenerator(style: .rigid)
+    private let softGen = UIImpactFeedbackGenerator(style: .soft)
+    private let notifyGen = UINotificationFeedbackGenerator()
+
+    private var lastTickAt: CFTimeInterval = 0
+    private let minTickInterval: CFTimeInterval = 0.025
+
+    private init() {
+        prepare()
+    }
+
+    private var isEnabled: Bool {
+        if let stored = UserDefaults.standard.object(forKey: "stv.haptics.enabled") as? Bool {
+            return stored
+        }
+        return true
+    }
+
+    func prepare() {
+        guard isEnabled else { return }
+        selectionGen.prepare()
+        lightGen.prepare()
+        mediumGen.prepare()
+        rigidGen.prepare()
+        softGen.prepare()
+        notifyGen.prepare()
+        ensureEngine()
+    }
+
+    func play(_ style: DS.HapticStyle) {
+        guard isEnabled else { return }
+
+        if isThrottled(style) {
+            let now = CACurrentMediaTime()
+            if now - lastTickAt < minTickInterval { return }
+            lastTickAt = now
+        }
+
+        if supportsHaptics, playCoreHaptic(style) {
+            return
+        }
+        playFallback(style)
+    }
+
+    private func isThrottled(_ style: DS.HapticStyle) -> Bool {
+        switch style {
+        case .selection, .segment, .pageSnap: return true
+        default: return false
+        }
+    }
+
+    private func ensureEngine() {
+        guard supportsHaptics else { return }
+        if engine == nil {
+            do {
+                let created = try CHHapticEngine()
+                created.isAutoShutdownEnabled = true
+                created.playsHapticsOnly = true
+                created.stoppedHandler = { [weak self] _ in
+                    Task { @MainActor in self?.engineNeedsStart = true }
+                }
+                created.resetHandler = { [weak self] in
+                    Task { @MainActor in self?.engineNeedsStart = true }
+                }
+                engine = created
+                engineNeedsStart = true
+            } catch {
+                engine = nil
+            }
+        }
+        if let engine, engineNeedsStart {
+            do {
+                try engine.start()
+                engineNeedsStart = false
+            } catch {
+                engineNeedsStart = true
+            }
+        }
+    }
+
+    private func playCoreHaptic(_ style: DS.HapticStyle) -> Bool {
+        ensureEngine()
+        guard let engine, !engineNeedsStart else { return false }
+
+        let events: [CHHapticEvent]
+        switch style {
+        case .selection:
+            events = [transient(intensity: 0.46, sharpness: 0.86)]
+        case .tab:
+            events = [transient(intensity: 0.56, sharpness: 0.82)]
+        case .segment:
+            events = [transient(intensity: 0.52, sharpness: 0.88)]
+        case .pageSnap:
+            events = [transient(intensity: 0.36, sharpness: 0.66)]
+        case .impactLight:
+            events = [transient(intensity: 0.45, sharpness: 0.55)]
+        case .impactMedium:
+            events = [transient(intensity: 0.72, sharpness: 0.58)]
+        case .impactRigid:
+            events = [transient(intensity: 0.82, sharpness: 0.92)]
+        case .impactSoft:
+            events = [transient(intensity: 0.50, sharpness: 0.25)]
+        case .confirm:
+            events = [
+                transient(intensity: 0.40, sharpness: 0.68, time: 0),
+                transient(intensity: 0.86, sharpness: 0.82, time: 0.055),
+            ]
+        case .warning:
+            events = [
+                transient(intensity: 0.65, sharpness: 0.48, time: 0),
+                transient(intensity: 0.48, sharpness: 0.42, time: 0.085),
+            ]
+        case .error:
+            events = [
+                transient(intensity: 0.78, sharpness: 0.62, time: 0),
+                transient(intensity: 0.62, sharpness: 0.54, time: 0.075),
+                transient(intensity: 0.44, sharpness: 0.46, time: 0.145),
+            ]
+        }
+
+        do {
+            let pattern = try CHHapticPattern(events: events, parameters: [])
+            let player = try engine.makePlayer(with: pattern)
+            try player.start(atTime: CHHapticTimeImmediate)
+            return true
+        } catch {
+            engineNeedsStart = true
+            return false
+        }
+    }
+
+    private func transient(intensity: Float, sharpness: Float, time: TimeInterval = 0) -> CHHapticEvent {
+        CHHapticEvent(
+            eventType: .hapticTransient,
+            parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+            ],
+            relativeTime: time
+        )
+    }
+
+    private func playFallback(_ style: DS.HapticStyle) {
+        switch style {
+        case .selection, .segment, .pageSnap:
+            selectionGen.selectionChanged()
+            selectionGen.prepare()
+        case .tab, .impactLight:
+            lightGen.impactOccurred(intensity: 0.75)
+            lightGen.prepare()
+        case .impactMedium:
+            mediumGen.impactOccurred()
+            mediumGen.prepare()
+        case .impactRigid:
+            rigidGen.impactOccurred()
+            rigidGen.prepare()
+        case .impactSoft:
+            softGen.impactOccurred()
+            softGen.prepare()
+        case .confirm:
+            notifyGen.notificationOccurred(.success)
+            notifyGen.prepare()
+        case .warning:
+            notifyGen.notificationOccurred(.warning)
+            notifyGen.prepare()
+        case .error:
+            notifyGen.notificationOccurred(.error)
+            notifyGen.prepare()
+        }
     }
 }
 
@@ -284,7 +495,7 @@ struct UnderlineTabLabel: View {
             .compatOnChange(of: on) { active in
                 guard active else { drawn = 1; return }
                 drawn = 0
-                withAnimation(.easeOut(duration: 0.46)) { drawn = 1 }
+                withAnimation(.easeOut(duration: 0.24)) { drawn = 1 }
             }
     }
 }
@@ -310,7 +521,7 @@ struct SegmentedTabs<T: Hashable>: View {
                 let on = it == selection
                 Button {
                     guard !on else { return }
-                    DS.tick()
+                    DS.haptic(.segment)
                     withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { selection = it }
                 } label: {
                     Text(label(it))

@@ -85,7 +85,7 @@ struct LibraryListView: View {
                                         else { selectedFavIDs.insert(s.id) }
                                     },
                                     onDelete: {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        DS.haptic(.impactRigid)
                                         withAnimation(DS.select) {
                                             selectedFavIDs.remove(s.id)
                                             library.removeFavorite(s)
@@ -127,7 +127,7 @@ struct LibraryListView: View {
             .buttonStyle(PressScale())
 
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                DS.haptic(.impactMedium)
                 withAnimation(DS.select) {
                     library.removeFavorites(selectedFavIDs)
                     selectedFavIDs.removeAll()
