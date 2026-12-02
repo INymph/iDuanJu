@@ -2179,66 +2179,230 @@ private struct PagerScrollBridge: UIViewRepresentable {
     }
 }
 
-private struct ChannelTabPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1)
-            .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation(DS.press, value: configuration.isPressed)
-    }
-}
-
-/// 分类条：未选中 17pt 次要色，选中 20pt 粗体 + 品牌色短条（随选中项滑动）；点击或翻页时选中项自动滚到居中。
+/// 分类条：原生 UIKit UIScrollView + UIButton 实现，彻底消除 SwiftUI ScrollView 吞触控与多源卡顿问题。
 struct HomeChannelBar<T: Hashable>: View {
     let items: [T]
     @Binding var selection: T
     let label: (T) -> String
     var ink: Color = .white
     var horizontalPadding: CGFloat = 20
-    @Namespace private var ns
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .lastTextBaseline, spacing: 2) {
-                    ForEach(items, id: \.self) { it in
-                        let on = it == selection
-                        // Do NOT wrap `selection = it` in `withAnimation`: `TabView(.page)` (`UIPageViewController`)
-                        // otherwise sweeps & synchronously instantiates every intermediate page on the main thread.
-                        Button {
-                            guard !on else { return }
-                            DS.haptic(.selection)
-                            selection = it
-                        } label: {
-                            UnderlineTabLabel(title: label(it), on: on, ink: ink, inkOff: STVTheme.secondary, ns: ns)
-                                .padding(.horizontal, 10)
-                                .frame(minWidth: 44, minHeight: 44, alignment: .bottom)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(ChannelTabPressStyle())
-                        .id(it)
-                        .accessibilityIdentifier("home.channel.\(label(it))")
-                        .accessibilityAddTraits(on ? .isSelected : [])
-                    }
+        ChannelBarRepresentable(
+            items: items,
+            selection: $selection,
+            label: label,
+            ink: ink,
+            horizontalPadding: horizontalPadding,
+            colorScheme: colorScheme,
+            reduceMotion: reduceMotion
+        )
+        .frame(height: 44)
+        .accessibilityIdentifier("home.channels")
+        .mask(LinearGradient(
+            stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93), .init(color: .clear, location: 1)],
+            startPoint: .leading,
+            endPoint: .trailing
+        ))
+        .onAppear { DS.prepareHaptics() }
+    }
+}
+
+private final class ChannelBarScrollView: UIScrollView {
+    override func touchesShouldCancel(in view: UIView) -> Bool { true }
+}
+
+private struct ChannelBarRepresentable<T: Hashable>: UIViewRepresentable {
+    let items: [T]
+    @Binding var selection: T
+    let label: (T) -> String
+    let ink: Color
+    let horizontalPadding: CGFloat
+    let colorScheme: ColorScheme
+    let reduceMotion: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> ChannelBarScrollView {
+        let sv = ChannelBarScrollView()
+        sv.showsHorizontalScrollIndicator = false
+        sv.showsVerticalScrollIndicator = false
+        sv.delaysContentTouches = false
+        sv.canCancelContentTouches = true
+        sv.alwaysBounceHorizontal = false
+        sv.clipsToBounds = true
+        sv.backgroundColor = .clear
+
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.alignment = .bottom
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        sv.addSubview(stack)
+
+        let underline = UIView()
+        underline.layer.cornerRadius = 1.75
+        underline.isUserInteractionEnabled = false
+        sv.addSubview(underline)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: sv.contentLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: sv.contentLayoutGuide.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: sv.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: sv.contentLayoutGuide.bottomAnchor),
+            stack.heightAnchor.constraint(equalTo: sv.frameLayoutGuide.heightAnchor),
+        ])
+
+        context.coordinator.scrollView = sv
+        context.coordinator.stackView = stack
+        context.coordinator.underlineView = underline
+        context.coordinator.sync(parent: self, animated: false)
+        return sv
+    }
+
+    func updateUIView(_ uiView: ChannelBarScrollView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.sync(parent: self, animated: !reduceMotion)
+    }
+
+    final class Coordinator: NSObject {
+        var parent: ChannelBarRepresentable
+        weak var scrollView: ChannelBarScrollView?
+        weak var stackView: UIStackView?
+        weak var underlineView: UIView?
+        private var cachedKeys: [String] = []
+        private var buttons: [UIButton] = []
+        private var lastSelectedIndex: Int?
+
+        init(parent: ChannelBarRepresentable) {
+            self.parent = parent
+        }
+
+        func sync(parent: ChannelBarRepresentable, animated: Bool) {
+            guard let sv = scrollView, let stack = stackView, let underline = underlineView else { return }
+            let pad = max(0, parent.horizontalPadding - 10)
+            if abs(sv.contentInset.left - pad) > 0.5 {
+                sv.contentInset = UIEdgeInsets(top: 0, left: pad, bottom: 0, right: pad)
+            }
+
+            let titles = parent.items.map(parent.label)
+            let itemsChanged = titles != cachedKeys
+            if itemsChanged {
+                cachedKeys = titles
+                buttons.forEach { $0.removeFromSuperview() }
+                buttons.removeAll()
+                for (idx, title) in titles.enumerated() {
+                    let btn = makeButton(title: title, index: idx)
+                    stack.addArrangedSubview(btn)
+                    buttons.append(btn)
                 }
-                .padding(.horizontal, max(0, horizontalPadding - 10))
-                .background(ScrollViewTouchOptimizer())
-                .animation(DS.motion(DS.select, reduce: reduceMotion), value: selection)
             }
-            .compatScrollBounceBasedOnSize(axes: .horizontal)
-            .accessibilityIdentifier("home.channels")
-            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
-                                         .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
-            .compatOnChange(of: selection) { it in
-                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(it, anchor: .center) }
+
+            let selectedIdx = parent.items.firstIndex(of: parent.selection)
+            let selectionChanged = itemsChanged || selectedIdx != lastSelectedIndex
+            lastSelectedIndex = selectedIdx
+
+            let activeInk = UIColor(parent.ink)
+            let idleInk = UIColor(STVTheme.secondary)
+            underline.backgroundColor = UIColor(STVTheme.accent)
+
+            for (idx, btn) in buttons.enumerated() {
+                let on = idx == selectedIdx
+                let title = titles[idx]
+                var cfg = btn.configuration ?? UIButton.Configuration.plain()
+                cfg.baseForegroundColor = on ? activeInk : idleInk
+                let font = UIFont.systemFont(ofSize: on ? 22 : 17, weight: on ? .heavy : .regular)
+                var attrs = AttributeContainer()
+                attrs.font = font
+                attrs.foregroundColor = on ? activeInk : idleInk
+                cfg.attributedTitle = AttributedString(title, attributes: attrs)
+                btn.configuration = cfg
+                btn.accessibilityTraits = on ? [.button, .selected] : [.button]
             }
-            .compatOnChange(of: items) { _ in proxy.scrollTo(selection, anchor: .center) }
-            .onAppear {
-                DS.prepareHaptics()
-                proxy.scrollTo(selection, anchor: .center)
+
+            sv.layoutIfNeeded()
+            sv.isScrollEnabled = sv.contentSize.width + pad * 2 > sv.bounds.width + 1
+
+            if let idx = selectedIdx, buttons.indices.contains(idx) {
+                let targetBtn = buttons[idx]
+                let barW = min(36, max(20, targetBtn.bounds.width - 20))
+                let targetFrame = CGRect(
+                    x: targetBtn.frame.minX + 10,
+                    y: sv.bounds.height - 4.5,
+                    width: barW,
+                    height: 3.5
+                )
+                underline.isHidden = false
+                if animated && !itemsChanged {
+                    UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.4, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                        underline.frame = targetFrame
+                    }
+                } else {
+                    underline.frame = targetFrame
+                }
+                if selectionChanged {
+                    scrollToCenter(button: targetBtn, in: sv, animated: animated && !itemsChanged)
+                }
+            } else {
+                underline.isHidden = true
             }
         }
-        .frame(height: 44)
+
+        private func makeButton(title: String, index: Int) -> UIButton {
+            let btn = UIButton(type: .custom)
+            btn.tag = index
+            var cfg = UIButton.Configuration.plain()
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 9, trailing: 10)
+            cfg.background.backgroundColor = .clear
+            btn.configuration = cfg
+            btn.accessibilityIdentifier = "home.channel.\(title)"
+            btn.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+
+            btn.addTarget(self, action: #selector(onTouchDown(_:)), for: .touchDown)
+            btn.addTarget(self, action: #selector(onTouchCancel(_:)), for: [.touchUpOutside, .touchCancel, .touchDragExit])
+            btn.addTarget(self, action: #selector(onTap(_:)), for: .touchUpInside)
+            return btn
+        }
+
+        @objc private func onTouchDown(_ sender: UIButton) {
+            Task { @MainActor in DS.prepareHaptics() }
+            UIView.animate(withDuration: 0.08, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                sender.alpha = 0.72
+                sender.transform = CGAffineTransform(scaleX: 0.94, y: 0.94)
+            }
+        }
+
+        @objc private func onTouchCancel(_ sender: UIButton) {
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                sender.alpha = 1
+                sender.transform = .identity
+            }
+        }
+
+        @objc private func onTap(_ sender: UIButton) {
+            onTouchCancel(sender)
+            let idx = sender.tag
+            guard parent.items.indices.contains(idx) else { return }
+            let picked = parent.items[idx]
+            Task { @MainActor in
+                DS.haptic(.selection)
+                if parent.selection != picked {
+                    parent.selection = picked
+                }
+            }
+        }
+
+        private func scrollToCenter(button: UIButton, in sv: UIScrollView, animated: Bool) {
+            guard sv.bounds.width > 0 else { return }
+            let minX = -sv.contentInset.left
+            let maxX = max(minX, sv.contentSize.width - sv.bounds.width + sv.contentInset.right)
+            let desired = button.center.x - sv.bounds.width / 2
+            let clamped = max(minX, min(desired, maxX))
+            sv.setContentOffset(CGPoint(x: clamped, y: 0), animated: animated)
+        }
     }
 }
 

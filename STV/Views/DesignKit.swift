@@ -291,20 +291,18 @@ private final class HapticEngine {
 /// micro-click without interfering with scrolling, swiping, or double-buzzing controls that have custom haptics.
 @MainActor
 enum GlobalTapHapticInstaller {
-    private static var installed = false
-    private static var observer: NSObjectProtocol?
+    private static var observers: [NSObjectProtocol] = []
 
     static func install() {
-        guard !installed else { return }
-        installed = true
         attachToExistingWindows()
-        observer = NotificationCenter.default.addObserver(
-            forName: UIWindow.didBecomeKeyNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
+        guard observers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIWindow.didBecomeKeyNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in attachToExistingWindows() }
-        }
+        })
+        observers.append(nc.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in attachToExistingWindows() }
+        })
     }
 
     private static func attachToExistingWindows() {
@@ -349,7 +347,7 @@ private final class GlobalTapHapticRecognizer: UIGestureRecognizer, UIGestureRec
         }
         startPoint = touch.location(in: view)
         startTime = CACurrentMediaTime()
-        Task { @MainActor in DS.prepareHaptics() }
+        MainActor.assumeIsolated { DS.prepareHaptics() }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -364,14 +362,14 @@ private final class GlobalTapHapticRecognizer: UIGestureRecognizer, UIGestureRec
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesEnded(touches, with: event)
         if state != .failed, CACurrentMediaTime() - startTime < 0.45 {
-            Task { @MainActor in DS.hapticIfIdle(.tap) }
+            MainActor.assumeIsolated { DS.hapticIfIdle(.tap) }
         }
-        state = .ended
+        state = .failed
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesCancelled(touches, with: event)
-        state = .cancelled
+        state = .failed
     }
 }
 

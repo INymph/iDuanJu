@@ -141,6 +141,7 @@ struct RootTabView: View {
             MusicNowPlayingView()
         }
         .onAppear {
+            GlobalTapHapticInstaller.install()
             Router.handler = { r in paths[tab].append(r) }
             #if DEBUG
             if ProcessInfo.processInfo.environment["STV_TD_OPEN"] == "1" { Router.push(.tdlib) }
