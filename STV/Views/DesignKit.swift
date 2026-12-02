@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import CoreHaptics
 
 // i短剧 redesign building blocks (ui-redesign/styles.css + video.css). Colours come from STVTheme; every size here
@@ -18,6 +19,8 @@ enum DS {
     static func motion(_ a: Animation, reduce: Bool) -> Animation { reduce ? .easeOut(duration: 0.18) : a }
 
     enum HapticStyle {
+        /// Ultra-light crisp micro-click for general global taps (cards, rows, links, buttons).
+        case tap
         /// Micro-tick for chips, source tabs, and list toggles.
         case selection
         /// Crisp mechanical switch for root tab bar / rail.
@@ -41,6 +44,9 @@ enum DS {
 
     /// Semantic, zero-latency haptic feedback backed by Core Haptics (with pre-warmed UIKit fallback).
     @MainActor static func haptic(_ style: HapticStyle) { HapticEngine.shared.play(style) }
+
+    /// Plays `style` only if no other haptic fired in the last 80ms (used by the global window tap recognizer).
+    @MainActor static func hapticIfIdle(_ style: HapticStyle = .tap) { HapticEngine.shared.playIfIdle(style) }
 
     /// Haptic tick for a meaningful selection (segment, tab, switch, reader theme). Never on plain navigation.
     @MainActor static func tick() { HapticEngine.shared.play(.selection) }
@@ -104,6 +110,7 @@ private final class HapticEngine {
     private let notifyGen = UINotificationFeedbackGenerator()
 
     private var lastTickAt: CFTimeInterval = 0
+    private var lastPlayedAt: CFTimeInterval = 0
     private let minTickInterval: CFTimeInterval = 0.025
 
     private init() {
@@ -128,14 +135,21 @@ private final class HapticEngine {
         ensureEngine()
     }
 
+    func playIfIdle(_ style: DS.HapticStyle) {
+        let now = CACurrentMediaTime()
+        guard now - lastPlayedAt > 0.08 else { return }
+        play(style)
+    }
+
     func play(_ style: DS.HapticStyle) {
         guard isEnabled else { return }
 
+        let now = CACurrentMediaTime()
         if isThrottled(style) {
-            let now = CACurrentMediaTime()
             if now - lastTickAt < minTickInterval { return }
             lastTickAt = now
         }
+        lastPlayedAt = now
 
         if supportsHaptics, playCoreHaptic(style) {
             return
@@ -145,7 +159,7 @@ private final class HapticEngine {
 
     private func isThrottled(_ style: DS.HapticStyle) -> Bool {
         switch style {
-        case .selection, .segment, .pageSnap: return true
+        case .tap, .selection, .segment, .pageSnap: return true
         default: return false
         }
     }
@@ -185,6 +199,8 @@ private final class HapticEngine {
 
         let events: [CHHapticEvent]
         switch style {
+        case .tap:
+            events = [transient(intensity: 0.38, sharpness: 0.88)]
         case .selection:
             events = [transient(intensity: 0.46, sharpness: 0.86)]
         case .tab:
@@ -243,7 +259,7 @@ private final class HapticEngine {
 
     private func playFallback(_ style: DS.HapticStyle) {
         switch style {
-        case .selection, .segment, .pageSnap:
+        case .tap, .selection, .segment, .pageSnap:
             selectionGen.selectionChanged()
             selectionGen.prepare()
         case .tab, .impactLight:
@@ -267,6 +283,124 @@ private final class HapticEngine {
         case .error:
             notifyGen.notificationOccurred(.error)
             notifyGen.prepare()
+        }
+    }
+}
+
+/// Window-level passive tap recognizer: gives every tap anywhere in the app an immediate, zero-latency
+/// micro-click without interfering with scrolling, swiping, or double-buzzing controls that have custom haptics.
+@MainActor
+enum GlobalTapHapticInstaller {
+    private static var installed = false
+    private static var observer: NSObjectProtocol?
+
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        attachToExistingWindows()
+        observer = NotificationCenter.default.addObserver(
+            forName: UIWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in attachToExistingWindows() }
+        }
+    }
+
+    private static func attachToExistingWindows() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                attach(to: window)
+            }
+        }
+    }
+
+    private static func attach(to window: UIWindow) {
+        let already = window.gestureRecognizers?.contains { $0 is GlobalTapHapticRecognizer } ?? false
+        guard !already else { return }
+        let rec = GlobalTapHapticRecognizer()
+        window.addGestureRecognizer(rec)
+    }
+}
+
+private final class GlobalTapHapticRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    private var startPoint: CGPoint = .zero
+    private var startTime: CFTimeInterval = 0
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+        delegate = self
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard touches.count == 1, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        startPoint = touch.location(in: view)
+        startTime = CACurrentMediaTime()
+        Task { @MainActor in DS.prepareHaptics() }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard let touch = touches.first else { return }
+        let p = touch.location(in: view)
+        if hypot(p.x - startPoint.x, p.y - startPoint.y) > 10 {
+            state = .failed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        if state != .failed, CACurrentMediaTime() - startTime < 0.45 {
+            Task { @MainActor in DS.hapticIfIdle(.tap) }
+        }
+        state = .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        state = .cancelled
+    }
+}
+
+/// Disables `delaysContentTouches` on an enclosing `UIScrollView` so horizontal tab bars respond on the first tap.
+struct ScrollViewTouchOptimizer: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = OptimizerView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        (uiView as? OptimizerView)?.apply()
+    }
+    private final class OptimizerView: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+        func apply() {
+            var cur: UIView? = superview
+            while let v = cur {
+                if let scroll = v as? UIScrollView {
+                    scroll.delaysContentTouches = false
+                    scroll.canCancelContentTouches = true
+                    break
+                }
+                cur = v.superview
+            }
         }
     }
 }

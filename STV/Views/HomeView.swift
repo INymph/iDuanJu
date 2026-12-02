@@ -267,6 +267,7 @@ struct HomeView: View {
     @State private var scrollSourceKey: String?
     @State private var pendingScrollKey: String?
     @State private var pendingScrollTask: Task<Void, Never>?
+    @StateObject private var pagerScroll = PagerScrollController()
     @State private var subs: [HomeSource: HomeTab]
     /// Cached: building it walks every site, plugin and 采集站, and it used to run several times per body.
     @State private var sources: [HomeSource] = HomeSource.all
@@ -368,6 +369,7 @@ struct HomeView: View {
                                 .id(s.key)
                         }
                     }
+                    .background(PagerScrollBridge(controller: pagerScroll))
                     .scrollTargetLayout()
                 }
                 .scrollTargetBehavior(.paging)
@@ -375,7 +377,8 @@ struct HomeView: View {
                 .scrollIndicators(.hidden)
                 .task(id: Int(geo.size.width)) {
                     guard geo.size.width > 0 else { return }
-                    if scrollSourceKey != source.key {
+                    if let idx = sources.firstIndex(of: source), scrollSourceKey != source.key {
+                        pagerScroll.scrollToPage(index: idx, width: geo.size.width, animated: false)
                         scrollSourceKey = source.key
                     }
                 }
@@ -386,18 +389,25 @@ struct HomeView: View {
                     let nextIdx = sources.firstIndex(of: next)
                     pendingScrollTask?.cancel()
                     pendingScrollKey = next.key
-                    let anim: Animation = if let prevIdx, let nextIdx, abs(prevIdx - nextIdx) <= 2 {
-                        DS.motion(DS.pager, reduce: reduceMotion)
-                    } else {
-                        DS.pageFade
-                    }
-                    withAnimation(anim) {
+                    let animated = !reduceMotion && {
+                        if let prevIdx, let nextIdx { return abs(prevIdx - nextIdx) <= 2 }
+                        return false
+                    }()
+                    if let nextIdx, geo.size.width > 0, pagerScroll.hasScrollView {
+                        pagerScroll.scrollToPage(index: nextIdx, width: geo.size.width, animated: animated)
                         scrollSourceKey = next.key
+                    } else {
+                        withAnimation(animated ? DS.pager : DS.pageFade) {
+                            scrollSourceKey = next.key
+                        }
                     }
                     pendingScrollTask = Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 420_000_000)
                         if !Task.isCancelled && pendingScrollKey == next.key {
                             pendingScrollKey = nil
+                            if scrollSourceKey != next.key {
+                                scrollSourceKey = next.key
+                            }
                         }
                     }
                 }
@@ -2123,6 +2133,52 @@ enum HomeFmt {
     }
 }
 
+private final class PagerScrollController: ObservableObject {
+    weak var scrollView: UIScrollView?
+    var hasScrollView: Bool { scrollView != nil }
+
+    @MainActor
+    func scrollToPage(index: Int, width: CGFloat, animated: Bool) {
+        guard let scrollView, width > 0 else { return }
+        let targetX = max(0, min(CGFloat(index) * width, max(0, scrollView.contentSize.width - width)))
+        if abs(scrollView.contentOffset.x - targetX) > 1 {
+            scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: animated)
+        }
+    }
+}
+
+private struct PagerScrollBridge: UIViewRepresentable {
+    let controller: PagerScrollController
+    func makeUIView(context: Context) -> UIView {
+        let v = ProbeView()
+        v.controller = controller
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        return v
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        (uiView as? ProbeView)?.attach()
+    }
+    private final class ProbeView: UIView {
+        weak var controller: PagerScrollController?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attach()
+        }
+        func attach() {
+            var cur: UIView? = superview
+            while let v = cur {
+                if let scroll = v as? UIScrollView {
+                    controller?.scrollView = scroll
+                    scroll.delaysContentTouches = false
+                    break
+                }
+                cur = v.superview
+            }
+        }
+    }
+}
+
 private struct ChannelTabPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -2166,8 +2222,10 @@ struct HomeChannelBar<T: Hashable>: View {
                     }
                 }
                 .padding(.horizontal, max(0, horizontalPadding - 10))
+                .background(ScrollViewTouchOptimizer())
                 .animation(DS.motion(DS.select, reduce: reduceMotion), value: selection)
             }
+            .compatScrollBounceBasedOnSize(axes: .horizontal)
             .accessibilityIdentifier("home.channels")
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
                                          .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))

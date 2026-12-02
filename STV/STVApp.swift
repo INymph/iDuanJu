@@ -7,7 +7,11 @@ struct STVApp: App {
     init() {
         CFSolver.install()
         // Load plugin / 采集站 indexes before anything reads `Sites.all` or `SourceGate`.
-        MainActor.assumeIsolated { _ = CMSStore.shared; _ = PluginStore.shared }
+        MainActor.assumeIsolated {
+            _ = CMSStore.shared
+            _ = PluginStore.shared
+            GlobalTapHapticInstaller.install()
+        }
     }
     private var shotMode: Bool {
         ProcessInfo.processInfo.environment["STV_SHOTS"] == "1"
